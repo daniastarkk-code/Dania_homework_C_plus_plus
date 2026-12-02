@@ -95,6 +95,83 @@ bool askInt(const string& prompt, int lo, int hi, int& out)
     }
 }
 
+// true  - пароль при введенні показується як ******
+// false - пароль видно на екрані (якщо захочете перевірити, що вводиться)
+const bool HIDE_PASSWORD = true;
+
+// символ UTF-16 -> байти UTF-8 (для збереження імені/пароля)
+void appendUtf8(string& s, unsigned int cp)
+{
+    if (cp < 0x80) s += (char)cp;
+    else if (cp < 0x800)
+    {
+        s += (char)(0xC0 | (cp >> 6));
+        s += (char)(0x80 | (cp & 0x3F));
+    }
+    else
+    {
+        s += (char)(0xE0 | (cp >> 12));
+        s += (char)(0x80 | ((cp >> 6) & 0x3F));
+        s += (char)(0x80 | (cp & 0x3F));
+    }
+}
+
+// Читає рядок прямо з клавіатури (події клавіш з windows.h), тому працює
+// незалежно від кодової сторінки і розкладки. mask = true - замість символів '*'.
+// Якщо введення не з консолі або консоль не відповідає - звичайне читання рядка.
+string readText(bool mask)
+{
+    HANDLE hIn = GetStdHandle(STD_INPUT_HANDLE);
+    DWORD mode = 0;
+    if (!GetConsoleMode(hIn, &mode)) return readLine();
+
+    SetConsoleMode(hIn, mode & ~(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT));
+    vector<unsigned int> chars;
+    bool failed = false;
+    bool done = false;
+    while (!done)
+    {
+        INPUT_RECORD rec;
+        DWORD got = 0;
+        if (!ReadConsoleInputW(hIn, &rec, 1, &got) || got == 0)
+        {
+            failed = true;
+            break;
+        }
+        if (rec.EventType != KEY_EVENT || !rec.Event.KeyEvent.bKeyDown) continue;
+
+        unsigned int c = (unsigned int)rec.Event.KeyEvent.uChar.UnicodeChar;
+        if (c == '\r' || c == '\n') done = true;                   // Enter
+        else if (c == 8 || c == 127)                               // Backspace
+        {
+            if (!chars.empty())
+            {
+                chars.pop_back();
+                cout << "\b \b" << flush;
+            }
+        }
+        else if (c >= 32)                                          // будь-який символ
+        {
+            chars.push_back(c);
+            if (mask) cout << '*' << flush;
+            else
+            {
+                string one;
+                appendUtf8(one, c);
+                cout << one << flush;
+            }
+        }
+    }
+    SetConsoleMode(hIn, mode);
+
+    if (failed && chars.empty()) return readLine();   // запасний варіант: звичайне читання
+    cout << "\n";
+    string s;
+    for (size_t i = 0; i < chars.size(); i++) appendUtf8(s, chars[i]);
+    return s;
+}
+
+string readPassword() { return readText(HIDE_PASSWORD); }
 
 struct Card {
     int rank;   // для королів, тузів, дам, вальтів
@@ -457,6 +534,7 @@ public:
     const vector<Card>& getHand() const { return hand; }
 
     void addChips(int c) { chips += c; }
+    void setName(const string& n) { name = n; }   // ім'я гравця = ім'я акаунта
 
 
     void newHand() {
@@ -507,7 +585,7 @@ public:
     }
 
     // начало ігри
-    virtual bool startGame(int chipsOfOpponent)
+    virtual bool startGame(int /*chipsOfOpponent*/)
     {
         cout << "\n=== START OF THE GAME ===\n";
         int c;
@@ -684,6 +762,193 @@ public:
     }
 };
 
+// ---------------------------------------------------------------------
+//  акаунти гравців і їх статистика (зберігається у файлах)
+// ---------------------------------------------------------------------
+const string ACCOUNTS_FILE = "accounts.txt";   // всі акаунти (для програми)
+
+// статистика одного гравця
+struct Stats
+{
+    int gamesPlayed;     // розпочато ігор
+    int gamesWon;        // ігор виграно (бот втратив усі фішки)
+    int gamesLost;       // ігор програно (гравець втратив усі фішки)
+    int handsPlayed;     // зіграно роздач
+    int handsWon;
+    int handsLost;
+    int handsTied;
+    int biggestPot;      // найбільший виграний банк
+    int netChips;        // сума виграшів мінус програшів за всі роздачі
+    int bestHandScore;   // найкраща комбінація на вскритті (-1 = ще не було)
+
+    Stats() : gamesPlayed(0), gamesWon(0), gamesLost(0), handsPlayed(0), handsWon(0),
+        handsLost(0), handsTied(0), biggestPot(0), netChips(0), bestHandScore(-1) {
+    }
+};
+
+struct Account
+{
+    string name;
+    unsigned long long passHash;   // пароль у відкритому вигляді не зберігається
+    Stats st;
+
+    Account() : passHash(0) {}
+};
+
+string toLower(const string& s)
+{
+    string r = s;
+    for (size_t i = 0; i < r.size(); i++)
+        if (r[i] >= 'A' && r[i] <= 'Z') r[i] = (char)(r[i] + 32);
+    return r;
+}
+
+// простий 64-бітний хеш FNV-1a (ім'я додається до пароля як "сіль")
+unsigned long long hashPassword(const string& name, const string& password)
+{
+    string s = toLower(name) + ":" + password;
+    unsigned long long h = 1469598103934665603ULL;
+    for (size_t i = 0; i < s.size(); i++)
+    {
+        h ^= (unsigned char)s[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+// ім'я: 3-15 символів, лише літери, цифри та _
+bool validUsername(const string& n, string& err)
+{
+    if (n.size() < 3 || n.size() > 15)
+    {
+        err = "Username must be 3-15 characters long.";
+        return false;
+    }
+    for (size_t i = 0; i < n.size(); i++)
+    {
+        char c = n[i];
+        bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+        if (!ok)
+        {
+            err = "Username may contain only Latin letters, digits and '_' (switch to the English keyboard layout).";
+            return false;
+        }
+    }
+    if (toLower(n) == "bot")
+    {
+        err = "This username is reserved.";
+        return false;
+    }
+    return true;
+}
+
+// текст статистики (виводиться на екран і записується у файл)
+string statsText(const Account& a)
+{
+    const Stats& s = a.st;
+    int unfinished = s.gamesPlayed - s.gamesWon - s.gamesLost;
+    if (unfinished < 0) unfinished = 0;
+    int rate = s.handsPlayed > 0 ? s.handsWon * 100 / s.handsPlayed : 0;
+    string net = (s.netChips > 0 ? "+" : "") + to_string(s.netChips);
+
+    string r;
+    r += "Player: " + a.name + "\n";
+    r += "--------------------------------------\n";
+    r += "Games played:           " + to_string(s.gamesPlayed) + "\n";
+    r += "Games won:              " + to_string(s.gamesWon) + "\n";
+    r += "Games lost:             " + to_string(s.gamesLost) + "\n";
+    r += "Games left unfinished:  " + to_string(unfinished) + "\n";
+    r += "Hands played:           " + to_string(s.handsPlayed) + "\n";
+    r += "Hands won:              " + to_string(s.handsWon) + " (" + to_string(rate) + "%)\n";
+    r += "Hands lost:             " + to_string(s.handsLost) + "\n";
+    r += "Hands tied:             " + to_string(s.handsTied) + "\n";
+    r += "Biggest pot won:        " + to_string(s.biggestPot) + "\n";
+    r += "Net chips (all hands):  " + net + "\n";
+    r += "Best hand at showdown:  " + (s.bestHandScore >= 0 ? handName(s.bestHandScore) : string("none yet")) + "\n";
+    return r;
+}
+
+class AccountManager
+{
+    vector<Account> accounts;
+
+public:
+    AccountManager() { load(); }
+
+    // читає всі акаунти з файлу
+    void load()
+    {
+        accounts.clear();
+        ifstream in(ACCOUNTS_FILE.c_str());
+        if (!in) return;   // файлу ще немає - це нормально
+        Account a;
+        while (in >> a.name >> a.passHash
+            >> a.st.gamesPlayed >> a.st.gamesWon >> a.st.gamesLost
+            >> a.st.handsPlayed >> a.st.handsWon >> a.st.handsLost >> a.st.handsTied
+            >> a.st.biggestPot >> a.st.netChips >> a.st.bestHandScore)
+        {
+            accounts.push_back(a);
+        }
+    }
+
+    // записує всі акаунти у файл
+    bool save() const
+    {
+        ofstream out(ACCOUNTS_FILE.c_str());
+        if (!out) return false;
+        for (size_t i = 0; i < accounts.size(); i++)
+        {
+            const Account& a = accounts[i];
+            out << a.name << ' ' << a.passHash << ' '
+                << a.st.gamesPlayed << ' ' << a.st.gamesWon << ' ' << a.st.gamesLost << ' '
+                << a.st.handsPlayed << ' ' << a.st.handsWon << ' ' << a.st.handsLost << ' '
+                << a.st.handsTied << ' ' << a.st.biggestPot << ' ' << a.st.netChips << ' '
+                << a.st.bestHandScore << '\n';
+        }
+        return out.good();
+    }
+
+    // читабельний звіт зі статистикою одного гравця: stats_<ім'я>.txt
+    bool writeReport(const Account& a) const
+    {
+        ofstream out(("stats_" + a.name + ".txt").c_str());
+        if (!out) return false;
+        out << statsText(a);
+        return out.good();
+    }
+
+    // індекс акаунта за іменем (великі/малі літери не важливі), -1 якщо немає
+    int find(const string& name) const
+    {
+        string low = toLower(name);
+        for (size_t i = 0; i < accounts.size(); i++)
+            if (toLower(accounts[i].name) == low) return (int)i;
+        return -1;
+    }
+
+    int add(const string& name, const string& password)
+    {
+        Account a;
+        a.name = name;
+        a.passHash = hashPassword(name, password);
+        accounts.push_back(a);
+        return (int)accounts.size() - 1;
+    }
+
+    // перевірка логіна і пароля: індекс акаунта або -1
+    int check(const string& name, const string& password) const
+    {
+        int i = find(name);
+        if (i < 0) return -1;
+        if (accounts[i].passHash != hashPassword(accounts[i].name, password)) return -1;
+        return i;
+    }
+
+    int count() const { return (int)accounts.size(); }
+
+    Account& get(int i) { return accounts[i]; }
+};
+
 class Game {
     Player human;
     Bot    bot;
@@ -693,27 +958,187 @@ class Game {
     bool humanDealer;
     int  handNo;
 
-public:
-    Game() : human("Player"), pot(0), humanDealer(false), handNo(0) {}
+    AccountManager accounts;
+    int  current;          // індекс акаунта, що увійшов (-1 = ніхто)
+    bool saveWarned;
+    int  handResult;       // результат роздачі: 1 виграш, -1 програш, 0 нічия
+    int  handPot;          // розмір банку в кінці роздачі
+    int  handBestScore;    // комбінація гравця на вскритті (-1 = не було вскриття)
 
-    //  меню 
-    void run() {
+public:
+    Game() : human("Player"), pot(0), humanDealer(false), handNo(0),
+        current(-1), saveWarned(false), handResult(0), handPot(0), handBestScore(-1) {
+    }
+
+    // заставка
+    void welcome()
+    {
         cout << "==============================================================\n";
         cout << "         POKER (Texas Hold'em): Player vs Bot\n";
         cout << "==============================================================\n";
-        while (!g_eof) {
-            cout << "\n=== MAIN MENU ===\n";
-            cout << "  1. Start game\n";
-            cout << "  0. Exit\n";
-            int ch;
-            if (!askInt("Your choice: ", 0, 1, ch)) break;
-            if (ch == 0) break;
-            playSession();
+    }
+
+    // реєстрація / вхід в акаунт (викликається з main перед грою)
+    // true - гравець увійшов в акаунт, false - гравець обрав вихід
+    bool authenticate()
+    {
+        while (!g_eof && current < 0)
+        {
+            if (accounts.count() == 0)
+            {
+                // акаунтів ще немає - одразу відкриваємо реєстрацію
+                cout << "\nNo accounts found. Please create the first one.\n";
+                registerDialog();
+                if (current < 0)
+                {
+                    cout << "Registration cancelled.\n";
+                    return false;
+                }
+            }
+            else if (!authMenu()) return false;
         }
-        cout << "\nThanks for playing!\n";
+        return current >= 0;
+    }
+
+    //  меню гравця, що увійшов
+    // true - гравець вийшов з акаунта (потрібен новий вхід), false - вихід з програми
+    bool run() {
+        while (!g_eof)
+        {
+            if (!accountMenu()) return false;
+            if (current < 0) return true;   // Log out
+        }
+        return false;
     }
 
 private:
+    // меню входу (поки ніхто не увійшов в акаунт)
+    bool authMenu()
+    {
+        cout << "\n=== WELCOME ===\n";
+        cout << "  1. Log in\n";
+        cout << "  2. Register\n";
+        cout << "  0. Exit\n";
+        int ch;
+        if (!askInt("Your choice: ", 0, 2, ch)) return false;
+        if (ch == 0) return false;
+        if (ch == 1) loginDialog();
+        else registerDialog();
+        return true;
+    }
+
+    // головне меню гравця, що увійшов
+    bool accountMenu()
+    {
+        cout << "\n=== MAIN MENU (player: " << human.getName() << ") ===\n";
+        cout << "  1. Start game\n";
+        cout << "  2. My statistics\n";
+        cout << "  3. Log out\n";
+        cout << "  0. Exit\n";
+        int ch;
+        if (!askInt("Your choice: ", 0, 3, ch)) return false;
+        if (ch == 0) return false;
+        if (ch == 1) playSession();
+        else if (ch == 2) showStats();
+        else
+        {
+            current = -1;
+            cout << "\nYou have logged out.\n";
+        }
+        return true;
+    }
+
+    void registerDialog()
+    {
+        cout << "\n=== REGISTRATION ===\n";
+        string name, err;
+        while (true)
+        {
+            cout << "Choose a username (3-15 Latin letters, digits or _; empty line = cancel): ";
+            name = readText(false);
+            if (g_eof || name.empty()) return;
+            if (!validUsername(name, err)) { cout << "  " << err << "\n"; continue; }
+            if (accounts.find(name) >= 0) { cout << "  This username is already taken.\n"; continue; }
+            break;
+        }
+        while (true)
+        {
+            cout << "Choose a password (at least 4 characters): ";
+            string p1 = readPassword();
+            if (g_eof) return;
+            if (p1.size() < 4) { cout << "  The password is too short.\n"; continue; }
+            cout << "Repeat the password: ";
+            string p2 = readPassword();
+            if (g_eof) return;
+            if (p1 != p2) { cout << "  Passwords do not match. Try again.\n"; continue; }
+            current = accounts.add(name, p1);
+            break;
+        }
+        human.setName(accounts.get(current).name);
+        saveAll();
+        cout << "\nAccount \"" << human.getName() << "\" created. You are logged in.\n";
+    }
+
+    void loginDialog()
+    {
+        cout << "\n=== LOG IN ===\n";
+        for (int attempt = 0; attempt < 3; attempt++)
+        {
+            cout << "Username (empty line = cancel): ";
+            string name = readText(false);
+            if (g_eof || name.empty()) return;
+            cout << "Password: ";
+            string pass = readPassword();
+            if (g_eof) return;
+            int idx = accounts.check(name, pass);
+            if (idx >= 0)
+            {
+                current = idx;
+                human.setName(accounts.get(idx).name);
+                cout << "\nWelcome back, " << human.getName() << "!\n";
+                return;
+            }
+            cout << "  Wrong username or password.\n";
+        }
+        cout << "  Too many failed attempts.\n";
+    }
+
+    void showStats()
+    {
+        cout << "\n=== STATISTICS ===\n";
+        cout << statsText(accounts.get(current));
+        cout << "(saved in " << ACCOUNTS_FILE << " and stats_" << human.getName() << ".txt)\n";
+    }
+
+    // записує акаунти та звіт поточного гравця у файли
+    void saveAll()
+    {
+        bool ok = accounts.save();
+        if (current >= 0) accounts.writeReport(accounts.get(current));
+        if (!ok && !saveWarned)
+        {
+            cout << "  [Warning: could not write " << ACCOUNTS_FILE << " - statistics will not be saved]\n";
+            saveWarned = true;
+        }
+    }
+
+    // оновлює статистику після кожної роздачі
+    void recordHand(int chipsBefore)
+    {
+        Stats& st = accounts.get(current).st;
+        st.handsPlayed++;
+        if (handResult == 1)
+        {
+            st.handsWon++;
+            if (handPot > st.biggestPot) st.biggestPot = handPot;
+        }
+        else if (handResult == -1) st.handsLost++;
+        else st.handsTied++;
+        st.netChips += human.getChips() - chipsBefore;
+        if (handBestScore > st.bestHandScore) st.bestHandScore = handBestScore;
+        saveAll();
+    }
+
     //  одна ігра 
     void playSession() {
         if (!human.startGame(0)) return;
@@ -721,10 +1146,14 @@ private:
         int startChips = human.getChips();
         handNo = 0;
         humanDealer = (rndRange(0, 1) == 1);
+        accounts.get(current).st.gamesPlayed++;
+        saveAll();
 
         while (human.getChips() > 0 && bot.getChips() > 0 && !g_eof) {
             handNo++;
+            int chipsBefore = human.getChips();
             playHand();
+            recordHand(chipsBefore);
             humanDealer = !humanDealer;
 
             if (human.getChips() == 0 || bot.getChips() == 0) break;
@@ -735,13 +1164,20 @@ private:
 
         cout << "\n================== GAME SUMMARY ==================\n";
         if (human.getChips() == 0)
+        {
             cout << "You lost all your chips. The bot won the game!\n";
+            accounts.get(current).st.gamesLost++;
+        }
         else if (bot.getChips() == 0)
+        {
             cout << "The bot lost all its chips. YOU WON THE GAME!\n";
+            accounts.get(current).st.gamesWon++;
+        }
         else
             cout << "The game is over.\n";
         cout << "Starting chips: " << startChips
             << ", you now have: " << human.getChips() << "\n";
+        saveAll();
     }
 
     void playHand()
@@ -750,9 +1186,12 @@ private:
         bot.newHand();
         board.clear();
         pot = 0;
+        handResult = 0;
+        handPot = 0;
+        handBestScore = -1;
 
         cout << "\n\n##############################################################\n";
-        cout << "  HAND #" << handNo << "   (dealer: " << (humanDealer ? "Player" : "Bot") << ")\n";
+        cout << "  HAND #" << handNo << "   (dealer: " << (humanDealer ? human.getName() : bot.getName()) << ")\n";
         cout << "##############################################################\n";
 
         dealCards();
@@ -786,7 +1225,7 @@ private:
         }
 
         cout << "\n--- Summary of hand #" << handNo << " ---\n";
-        cout << "  Player: " << human.getChips() << " chips   |   Bot: " << bot.getChips() << " chips\n";
+        cout << "  " << human.getName() << ": " << human.getChips() << " chips   |   Bot: " << bot.getChips() << " chips\n";
     }
 
 
@@ -961,6 +1400,8 @@ private:
     {
         Player* winner = human.isFolded() ? static_cast<Player*>(&bot) : &human;
         cout << "\n" << winner->getName() << " wins the pot: " << pot << " chips.\n";
+        handPot = pot;
+        handResult = (winner == &human) ? 1 : -1;
         winner->addChips(pot);
         pot = 0;
         if (winner == &human) bot.playLoseSound();
@@ -992,23 +1433,28 @@ private:
 
         int hs = bestScore(joinCards(human.getHand(), board));
         int bs = bestScore(joinCards(bot.getHand(), board));
-        cout << "\nPlayer's hand: " << handName(hs) << "\n";
-        cout << "Bot's hand:    " << handName(bs) << "\n\n";
+        handBestScore = hs;
+        handPot = pot;
+        cout << "\n" << human.getName() << "'s hand: " << handName(hs) << "\n";
+        cout << "Bot's hand: " << handName(bs) << "\n\n";
 
         if (hs > bs) {
-            cout << "*** WINNER: PLAYER! Pot: " << pot << " chips ***\n";
+            cout << "*** WINNER: " << human.getName() << "! Pot: " << pot << " chips ***\n";
+            handResult = 1;
             human.addChips(pot);
             pot = 0;
             bot.playLoseSound();
         }
         else if (bs > hs) {
             cout << "*** WINNER: BOT! Pot: " << pot << " chips ***\n";
+            handResult = -1;
             bot.addChips(pot);
             pot = 0;
             bot.playWinSound();
         }
         else {
             cout << "*** TIE! The pot is split equally ***\n";
+            handResult = 0;
             human.addChips(pot - pot / 2);
             bot.addChips(pot / 2);
             pot = 0;
@@ -1023,8 +1469,14 @@ int main()
 
     g_seed = (unsigned int)GetTickCount() * 2654435761u + 12345u;
     if (g_seed == 0) g_seed = 1;
-    for (int i = 0; i < 10; i++) rnd32();   // розминка генератора функцій щоб варіанти не повторювались кожної гри
+    for (int i = 0; i < 10; i++) rnd32();   // розминка генератора функцій щоб варіанти не повторювались кожної ігри
 
     Game game;
-    game.run();
+    game.welcome();
+    while (game.authenticate())   // спочатку з'являється реєстрація / вхід
+    {
+        if (!game.run()) break;   // run() повертає true після виходу з акаунта
+    }
+    cout << "\nThanks for playing!\n";
+    return 0;
 }

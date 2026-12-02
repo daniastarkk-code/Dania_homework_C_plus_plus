@@ -1,0 +1,13 @@
+Player: Dania
+--------------------------------------
+Games played:           1
+Games won:              1
+Games lost:             0
+Games left unfinished:  0
+Hands played:           2
+Hands won:              2 (100%)
+Hands lost:             0
+Hands tied:             0
+Biggest pot won:        2990
+Net chips (all hands):  +1500
+Best hand at showdown:  Full house
