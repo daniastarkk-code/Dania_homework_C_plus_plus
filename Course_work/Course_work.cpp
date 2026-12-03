@@ -48,7 +48,7 @@ string repeatStr(const string& s, int n) {
     return r;
 }
 
-// Reads a line (handles closed input)
+//зчитати рядок з консолі
 string readLine()
 {
     string s;
@@ -117,8 +117,6 @@ void appendUtf8(string& s, unsigned int cp)
 }
 
 // Читає рядок прямо з клавіатури (події клавіш з windows.h), тому працює
-// незалежно від кодової сторінки і розкладки. mask = true - замість символів '*'.
-// Якщо введення не з консолі або консоль не відповідає - звичайне читання рядка.
 string readText(bool mask)
 {
     HANDLE hIn = GetStdHandle(STD_INPUT_HANDLE);
@@ -141,8 +139,8 @@ string readText(bool mask)
         if (rec.EventType != KEY_EVENT || !rec.Event.KeyEvent.bKeyDown) continue;
 
         unsigned int c = (unsigned int)rec.Event.KeyEvent.uChar.UnicodeChar;
-        if (c == '\r' || c == '\n') done = true;                   // Enter
-        else if (c == 8 || c == 127)                               // Backspace
+        if (c == '\r' || c == '\n') done = true;                   
+        else if (c == 8 || c == 127)                               
         {
             if (!chars.empty())
             {
@@ -337,7 +335,7 @@ int evaluate5(const Card* c)
                 n++;
             }
 
-    // Straight (including the wheel A-2-3-4-5)
+    // стріт
     bool straight = false;
     int hi = 0;
     if (n == 5)
@@ -770,16 +768,16 @@ const string ACCOUNTS_FILE = "accounts.txt";   // всі акаунти (для 
 // статистика одного гравця
 struct Stats
 {
-    int gamesPlayed;     // розпочато ігор
-    int gamesWon;        // ігор виграно (бот втратив усі фішки)
-    int gamesLost;       // ігор програно (гравець втратив усі фішки)
-    int handsPlayed;     // зіграно роздач
+    int gamesPlayed;     
+    int gamesWon;        
+    int gamesLost;      
+    int handsPlayed;     
     int handsWon;
     int handsLost;
     int handsTied;
-    int biggestPot;      // найбільший виграний банк
-    int netChips;        // сума виграшів мінус програшів за всі роздачі
-    int bestHandScore;   // найкраща комбінація на вскритті (-1 = ще не було)
+    int biggestPot;      
+    int netChips;        
+    int bestHandScore;   
 
     Stats() : gamesPlayed(0), gamesWon(0), gamesLost(0), handsPlayed(0), handsWon(0),
         handsLost(0), handsTied(0), biggestPot(0), netChips(0), bestHandScore(-1) {
@@ -842,7 +840,7 @@ bool validUsername(const string& n, string& err)
     return true;
 }
 
-// текст статистики (виводиться на екран і записується у файл)
+// текст статистики 
 string statsText(const Account& a)
 {
     const Stats& s = a.st;
@@ -908,7 +906,7 @@ public:
         return out.good();
     }
 
-    // читабельний звіт зі статистикою одного гравця: stats_<ім'я>.txt
+    // читабельний звіт зі статистикою одного гравця
     bool writeReport(const Account& a) const
     {
         ofstream out(("stats_" + a.name + ".txt").c_str());
@@ -917,7 +915,7 @@ public:
         return out.good();
     }
 
-    // індекс акаунта за іменем (великі/малі літери не важливі), -1 якщо немає
+    // індекс акаунта
     int find(const string& name) const
     {
         string low = toLower(name);
@@ -935,7 +933,7 @@ public:
         return (int)accounts.size() - 1;
     }
 
-    // перевірка логіна і пароля: індекс акаунта або -1
+    // перевірка логіна і пароля
     int check(const string& name, const string& password) const
     {
         int i = find(name);
@@ -959,11 +957,11 @@ class Game {
     int  handNo;
 
     AccountManager accounts;
-    int  current;          // індекс акаунта, що увійшов (-1 = ніхто)
+    int  current;          
     bool saveWarned;
-    int  handResult;       // результат роздачі: 1 виграш, -1 програш, 0 нічия
-    int  handPot;          // розмір банку в кінці роздачі
-    int  handBestScore;    // комбінація гравця на вскритті (-1 = не було вскриття)
+    int  handResult;       
+    int  handPot;         
+    int  handBestScore;   
 
 public:
     Game() : human("Player"), pot(0), humanDealer(false), handNo(0),
@@ -978,15 +976,13 @@ public:
         cout << "==============================================================\n";
     }
 
-    // реєстрація / вхід в акаунт (викликається з main перед грою)
-    // true - гравець увійшов в акаунт, false - гравець обрав вихід
+    // реєстрація / вхід в акаунт 
     bool authenticate()
     {
         while (!g_eof && current < 0)
         {
             if (accounts.count() == 0)
             {
-                // акаунтів ще немає - одразу відкриваємо реєстрацію
                 cout << "\nNo accounts found. Please create the first one.\n";
                 registerDialog();
                 if (current < 0)
@@ -1006,13 +1002,12 @@ public:
         while (!g_eof)
         {
             if (!accountMenu()) return false;
-            if (current < 0) return true;   // Log out
+            if (current < 0) return true;   
         }
         return false;
     }
 
 private:
-    // меню входу (поки ніхто не увійшов в акаунт)
     bool authMenu()
     {
         cout << "\n=== WELCOME ===\n";
@@ -1473,10 +1468,9 @@ int main()
 
     Game game;
     game.welcome();
-    while (game.authenticate())   // спочатку з'являється реєстрація / вхід
+    while (game.authenticate())  
     {
         if (!game.run()) break;   // run() повертає true після виходу з акаунта
     }
     cout << "\nThanks for playing!\n";
-    return 0;
 }
